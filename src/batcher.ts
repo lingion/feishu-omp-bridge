@@ -39,6 +39,7 @@ export class MessageBatcher {
 	private readonly onFlush: (chatId: string, items: BatchedItem[]) => Promise<void>;
 	private readonly buffers = new Map<string, BatchedItem[]>();
 	private readonly timers = new Map<string, ReturnType<typeof setTimeout>>();
+	private readonly inflight = new Set<Promise<void>>();
 
 	constructor(cfg: Partial<BatchConfig>, onFlush: (chatId: string, items: BatchedItem[]) => Promise<void>) {
 		this.cfg = { ...DEFAULT_BATCH_CONFIG, ...cfg };
@@ -70,13 +71,20 @@ export class MessageBatcher {
 		const items = this.buffers.get(chatId);
 		if (!items || items.length === 0) return;
 		this.buffers.delete(chatId);
-		void this.onFlush(chatId, items).catch((e) => console.error("batch flush failed", e));
+		const p = this.onFlush(chatId, items).catch((e) => console.error("batch flush failed", e));
+		this.inflight.add(p);
+		void p.finally(() => this.inflight.delete(p));
 	}
 
 	/** Flush everything (shutdown). Iterates buffers, not timers: a buffer can
-	 * exist without a timer after a capacity flush race, and must not be lost. */
-	flushAll(): void {
+	 * exist without a timer after a capacity flush race, and must not be lost.
+	 * Resolves only after every flush handler (including ones already running)
+	 * has settled, so shutdown does not exit the process mid-turn. */
+	async flushAll(): Promise<void> {
 		for (const chatId of Array.from(this.buffers.keys())) this.flushNow(chatId);
+		while (this.inflight.size > 0) {
+			await Promise.allSettled(Array.from(this.inflight));
+		}
 	}
 
 	private schedule(chatId: string, lastChunkLen: number, hasMedia?: boolean): void {

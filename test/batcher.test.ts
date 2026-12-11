@@ -47,6 +47,17 @@ describe("MessageBatcher", () => {
 		expect(flushes[1].map((i) => i.text)).toEqual(["c"]);
 	});
 
+	test("flushAll resolves only after in-flight flush handlers complete (shutdown must not exit mid-turn)", async () => {
+		let completed = false;
+		const b = new MessageBatcher({ delayMs: 5000 }, async () => {
+			await Bun.sleep(50);
+			completed = true;
+		});
+		b.add("k", item("a", "om_1"));
+		await b.flushAll();
+		expect(completed).toBe(true);
+	});
+
 	test("different chats flush independently", async () => {
 		const flushes: Array<[string, number]> = [];
 		const b = new MessageBatcher({ delayMs: 20 }, async (k, items) => {

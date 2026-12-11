@@ -468,8 +468,10 @@ class FeishuBridge {
 	private async shutdown(): Promise<void> {
 		console.info("feishu-omp bridge shutting down…");
 		this.supervisor?.stop();
-		// Flush buffered inbound messages so a graceful restart does not drop them.
-		this.batcher.flushAll();
+		// Flush buffered inbound messages so a graceful restart does not drop
+		// them, and WAIT for the resulting turns: exiting mid-flush would close
+		// the ledger/store under a running turn and lose the reply anyway.
+		await this.batcher.flushAll();
 		await this.omp.disposeAll();
 		this.store.close();
 		this.access.close();
