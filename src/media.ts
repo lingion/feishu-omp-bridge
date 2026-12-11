@@ -46,6 +46,7 @@ export class FeishuMedia {
 		await mkdir(this.tmpDir, { recursive: true });
 		await res.writeFile(path);
 		const buf = await readFile(path);
+		this.enforceSizeLimit(buf.length, fileKey);
 		const data = buf.toString("base64");
 		// messageResource doesn't return content-type; sniff from bytes / extension.
 		const mimeType = sniffMime(fileKey, buf);
@@ -73,7 +74,18 @@ export class FeishuMedia {
 		const path = join(incomingDir, `${randomBytes(4).toString("hex")}-${safeName}`);
 		await res.writeFile(path);
 		const buf = await readFile(path);
+		this.enforceSizeLimit(buf.length, safeName);
 		return { path, fileName: safeName, mimeType: sniffMime(safeName, buf) };
+	}
+
+	/** Reject downloads beyond the configured mediaMaxMb cap (was never enforced). */
+	private enforceSizeLimit(bytes: number, name: string): void {
+		const maxBytes = this.cfg.mediaMaxMb * 1024 * 1024;
+		if (bytes > maxBytes) {
+			throw new Error(
+				`attachment ${name} too large: ${(bytes / 1024 / 1024).toFixed(1)} MiB > mediaMaxMb=${this.cfg.mediaMaxMb}`,
+			);
+		}
 	}
 
 	/**
