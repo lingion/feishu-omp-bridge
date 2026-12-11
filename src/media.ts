@@ -174,24 +174,28 @@ export class FeishuMedia {
 
 	/** Remove the typing reaction once the turn completes. */
 	async clearTyping(messageId: string): Promise<void> {
-		// List reactions, find our 👀, delete it. Simplified: try by listing.
+		// List OK reactions and delete ONLY the bot's own (operator_type "app").
+		// Deleting every OK reaction would wipe human users' reactions too.
 		try {
 			const list = await this.client.im.v1.messageReaction.list({
 				params: { page_size: 50, reaction_type: TYPING_EMOJI },
 				path: { message_id: messageId },
 			});
-			const items = (list.data?.items ?? []) as Array<{ reaction_id?: string }>;
+			const items = (list.data?.items ?? []) as Array<{
+				reaction_id?: string;
+				operator?: { operator_type?: string };
+			}>;
 			await Promise.all(
-				items.map((it) =>
-					it.reaction_id
-						? this.client.im.v1.messageReaction.delete({
-								path: {
-									message_id: messageId,
-									reaction_id: it.reaction_id,
-								},
-							})
-						: Promise.resolve(),
-				),
+				items
+					.filter((it) => it.reaction_id && it.operator?.operator_type === "app")
+					.map((it) =>
+						this.client.im.v1.messageReaction.delete({
+							path: {
+								message_id: messageId,
+								reaction_id: it.reaction_id!,
+							},
+						}),
+					),
 			);
 		} catch {
 			// best-effort
