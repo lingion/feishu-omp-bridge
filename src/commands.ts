@@ -5,6 +5,10 @@ import type { OmpSessionManager } from "./omp.ts";
 /** A slash command handler. Returns text to send back, or void for side effects. */
 export type CommandContext = {
 	chatId: string;
+	/** Session scope key (dm:open_id / grp:chat[:...]) — sessions and model
+	 * overrides are stored under this key, NOT the raw chat_id. Falls back to
+	 * chatId when omitted (legacy callers). */
+	sessionKey?: string;
 	openId: string;
 	args: string;
 	reply: (text: string) => Promise<void>;
@@ -12,12 +16,15 @@ export type CommandContext = {
 	access: AccessControl;
 };
 
+/** What handlers receive: sessionKey is always resolved by route(). */
+export type ResolvedCommandContext = CommandContext & { sessionKey: string };
+
 export type Command = {
 	name: string;
 	description: string;
 	/** admin-only commands are gated to the admin tier; others honor userAllowedCommands. */
 	adminOnly?: boolean;
-	execute: (ctx: CommandContext) => Promise<string | void>;
+	execute: (ctx: ResolvedCommandContext) => Promise<string | void>;
 };
 
 /** Per-chat persisted overrides (model) live in the session store; injected here. */
@@ -59,7 +66,7 @@ export class CommandRegistry {
 				output: `/${name} is not available to your tier. /whoami shows your access.`,
 			};
 		}
-		const out = await cmd.execute({ ...ctx, args });
+		const out = await cmd.execute({ ...ctx, args, sessionKey: ctx.sessionKey ?? ctx.chatId });
 		return { handled: true, output: out ?? undefined };
 	}
 
@@ -105,7 +112,7 @@ export class CommandRegistry {
 			description: "Show bridge + current chat status",
 			execute: (ctx) => {
 				const model =
-					this.overrides.getModel(ctx.chatId) ?? this.cfg.ompModel ?? "(omp default)";
+					this.overrides.getModel(ctx.sessionKey) ?? this.cfg.ompModel ?? "(omp default)";
 				return Promise.resolve(
 					`domain: ${this.cfg.domain}\ncmpCwd: ${this.cfg.ompCwd}\n` +
 						`model: ${model}\ndmPolicy: ${this.cfg.dmPolicy}\n` +
@@ -118,7 +125,7 @@ export class CommandRegistry {
 			name: "reset",
 			description: "Reset this chat's omp session",
 			execute: async (ctx) => {
-				await ctx.omp.dispose(ctx.chatId);
+				await ctx.omp.dispose(ctx.sessionKey);
 				return "Session reset. Next message starts fresh.";
 			},
 		});
@@ -129,13 +136,13 @@ export class CommandRegistry {
 			execute: (ctx) => {
 				if (!ctx.args) {
 					const m =
-						this.overrides.getModel(ctx.chatId) ?? this.cfg.ompModel ?? "(omp default)";
+						this.overrides.getModel(ctx.sessionKey) ?? this.cfg.ompModel ?? "(omp default)";
 					return Promise.resolve(`Current model: ${m}`);
 				}
 				if (ctx.access.tier(ctx.openId) !== "admin") {
 					return Promise.resolve("Only admins can change the model.");
 				}
-				this.overrides.setModel(ctx.chatId, ctx.args);
+				this.overrides.setModel(ctx.sessionKey, ctx.args);
 				return Promise.resolve(`Model for this chat set to: ${ctx.args}`);
 			},
 		});
@@ -145,7 +152,7 @@ export class CommandRegistry {
 			description: "List named omp sessions for this chat",
 			adminOnly: true,
 			execute: async (ctx) => {
-				const list = await ctx.omp.listNamed(ctx.chatId);
+				const list = await ctx.omp.listNamed(ctx.sessionKey);
 				if (list.length === 0) return "No named sessions.";
 				return list.map((s) => `  ${s.name} (${s.id})`).join("\n");
 			},
@@ -157,7 +164,7 @@ export class CommandRegistry {
 			adminOnly: true,
 			execute: async (ctx) => {
 				if (!ctx.args) return "Usage: /resume <name>";
-				const ok = await ctx.omp.resumeNamed(ctx.chatId, ctx.args);
+				const ok = await ctx.omp.resumeNamed(ctx.sessionKey, ctx.args);
 				return ok ? `Resumed session: ${ctx.args}` : `No session named "${ctx.args}".`;
 		},
 	});
@@ -166,7 +173,7 @@ export class CommandRegistry {
 			name: "stop",
 			description: "Abort the running omp turn for this chat",
 			execute: async (ctx) => {
-				const ok = await ctx.omp.abort(ctx.chatId);
+				const ok = await ctx.omp.abort(ctx.sessionKey);
 				return ok ? "Aborted current turn." : "No active turn to abort.";
 			},
 		});
@@ -175,7 +182,7 @@ export class CommandRegistry {
 			name: "usage",
 			description: "Show context/token usage for this chat's session",
 			execute: async (ctx) => {
-				return await ctx.omp.getContextUsage(ctx.chatId);
+				return await ctx.omp.getContextUsage(ctx.sessionKey);
 			},
 		});
 	}

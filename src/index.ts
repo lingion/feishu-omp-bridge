@@ -231,6 +231,7 @@ class FeishuBridge {
 		if (text.startsWith("/")) {
 			const routed = await this.commands.route(text, {
 				chatId: data.message.chat_id,
+				sessionKey: key,
 				openId,
 				args: "",
 				reply: (t) => this.sendText(data.message.chat_id, t),
@@ -261,19 +262,35 @@ class FeishuBridge {
 		if (this.cfg.typingIndicator && firstMsgId) {
 			void this.media.typing(firstMsgId);
 		}
-		await this.chatLocks.run(key, async () => {
-			const { text, images } = mergeBatched(items);
-			await this.ensureSession(key);
-			const chatId = items[0]?.chatId ?? "";
-			const reply = new FeishuReply(this.client, chatId, this.cfg, firstMsgId);
-			console.error(`[prompt] key=${key} batch=${items.length} model=${this.overrides.getModel(key) ?? this.cfg.ompModel ?? "(default)"}`);
-			const full = await this.omp.prompt(key, text, (delta) => reply.update(delta), images);
-			await reply.finish(full || "Turn complete.");
-			console.error(`[reply] key=${key} len=${full.length}c preview=${JSON.stringify(full.slice(0, 120))}`);
-		});
-		// Clear typing after batch turn completes.
-		if (this.cfg.typingIndicator && firstMsgId) {
-			void this.media.clearTyping(firstMsgId);
+		try {
+			await this.chatLocks.run(key, async () => {
+				const { text, images } = mergeBatched(items);
+				// Apply the persisted per-chat /model override before create/resume.
+				this.omp.setModel(key, this.overrides.getModel(key));
+				await this.ensureSession(key);
+				const chatId = items[0]?.chatId ?? "";
+				const reply = new FeishuReply(this.client, chatId, this.cfg, firstMsgId);
+				console.error(`[prompt] key=${key} batch=${items.length} model=${this.overrides.getModel(key) ?? this.cfg.ompModel ?? "(default)"}`);
+				const full = await this.omp.prompt(key, text, (delta) => reply.update(delta), images);
+				const finalText = full || "Turn complete.";
+				// At-least-once durability: record before sending, confirm after.
+				const ledgerId = this.cfg.deliveryLedger ? this.ledger.enqueue(chatId, finalText) : null;
+				try {
+					await reply.finish(finalText);
+				} catch (err) {
+					// Mid-send failure is ambiguous: mark recovered so the next boot
+					// redelivers with a "may be a duplicate" prefix.
+					if (ledgerId !== null) this.ledger.markRecovered(ledgerId);
+					throw err;
+				}
+				if (ledgerId !== null) this.ledger.markDelivered(ledgerId);
+				console.error(`[reply] key=${key} len=${full.length}c preview=${JSON.stringify(full.slice(0, 120))}`);
+			});
+		} finally {
+			// Clear typing even when the turn failed (previously leaked on error).
+			if (this.cfg.typingIndicator && firstMsgId) {
+				void this.media.clearTyping(firstMsgId);
+			}
 		}
 	}
 
@@ -436,8 +453,14 @@ class FeishuBridge {
 		const pending = this.ledger.pendingRedelivery();
 		for (const row of pending) {
 			const text = row.recovered ? `♻️ Recovered reply (may be a duplicate):\n${row.text}` : row.text;
-			await this.sendText(row.chatId, text);
-			this.ledger.markDelivered(row.id);
+			try {
+				await this.sendText(row.chatId, text);
+				this.ledger.markDelivered(row.id);
+			} catch (err) {
+				// Leave the row pending so the next boot retries; previously one
+				// failed redelivery aborted the whole loop and stranded the rest.
+				console.error(`[ledger] redelivery failed for row ${row.id}, will retry next boot`, err);
+			}
 		}
 		if (pending.length > 0) console.info(`[ledger] redelivered ${pending.length} orphaned replies`);
 	}
@@ -445,6 +468,8 @@ class FeishuBridge {
 	private async shutdown(): Promise<void> {
 		console.info("feishu-omp bridge shutting down…");
 		this.supervisor?.stop();
+		// Flush buffered inbound messages so a graceful restart does not drop them.
+		this.batcher.flushAll();
 		await this.omp.disposeAll();
 		this.store.close();
 		this.access.close();
