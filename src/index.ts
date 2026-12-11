@@ -16,6 +16,7 @@ import { hydrateBotIdentity, messageMentionsBot, type BotIdentity } from "./ment
 import type { IncomingMessage } from "./types.ts";
 import { SenderResolver } from "./sender.ts";
 import { MessageBatcher, mergeBatched, type BatchedItem } from "./batcher.ts";
+import { EventDedup } from "./dedup.ts";
 
 const FEISHU_TEXT_LIMIT = 4000;
 
@@ -46,6 +47,7 @@ class FeishuBridge {
 	private readonly overrides: ModelOverrideStore;
 	private readonly chatLocks = new ChatLocks();
 	private readonly cardDedup = new CardActionDedup();
+	private readonly inboundDedup = new EventDedup();
 	private bot: BotIdentity = {};
 	private readonly events!: FeishuEvents;
 	private senderResolver!: SenderResolver;
@@ -101,6 +103,12 @@ class FeishuBridge {
 
 		const dispatcher = new lark.EventDispatcher({}).register({
 			"im.message.receive_v1": async (data) => {
+				// At-least-once delivery: drop redelivered events (reconnect replay).
+				const dedupKey = readStr(data, "event_id") || data.message?.message_id || "";
+				if (this.inboundDedup.isDuplicate(dedupKey)) {
+					console.error(`[dedup] duplicate event dropped key=${dedupKey}`);
+					return;
+				}
 				this.enqueue(data).catch((e) => console.error("handle failed", e));
 			},
 			// swallow reaction events from our own typing indicator
