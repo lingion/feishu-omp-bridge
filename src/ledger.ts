@@ -74,7 +74,7 @@ export class DeliveryLedger {
 		const rows = this.db
 			.prepare(
 				"SELECT id, chat_id, text, status, created_at FROM delivery " +
-					"WHERE status IN ('pending','recovered') AND created_at >= ? ORDER BY created_at",
+					"WHERE status IN ('pending','recovered') AND created_at > ? ORDER BY created_at",
 			)
 			.all(cutoff) as Array<LedgerRow>;
 		return rows.map((r) => ({
