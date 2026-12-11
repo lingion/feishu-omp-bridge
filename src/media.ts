@@ -1,5 +1,5 @@
 import type * as lark from "@larksuiteoapi/node-sdk";
-import { writeFile, readFile, mkdir } from "node:fs/promises";
+import { writeFile, readFile, mkdir, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { randomBytes } from "node:crypto";
@@ -46,7 +46,14 @@ export class FeishuMedia {
 		await mkdir(this.tmpDir, { recursive: true });
 		await res.writeFile(path);
 		const buf = await readFile(path);
-		this.enforceSizeLimit(buf.length, fileKey);
+		try {
+			this.enforceSizeLimit(buf.length, fileKey);
+		} catch (err) {
+			// Rejected downloads must not accumulate on disk: the file was
+			// already written before the cap check, so remove it on rejection.
+			await unlink(path).catch(() => {});
+			throw err;
+		}
 		const data = buf.toString("base64");
 		// messageResource doesn't return content-type; sniff from bytes / extension.
 		const mimeType = sniffMime(fileKey, buf);
@@ -74,7 +81,12 @@ export class FeishuMedia {
 		const path = join(incomingDir, `${randomBytes(4).toString("hex")}-${safeName}`);
 		await res.writeFile(path);
 		const buf = await readFile(path);
-		this.enforceSizeLimit(buf.length, safeName);
+		try {
+			this.enforceSizeLimit(buf.length, safeName);
+		} catch (err) {
+			await unlink(path).catch(() => {});
+			throw err;
+		}
 		return { path, fileName: safeName, mimeType: sniffMime(safeName, buf) };
 	}
 

@@ -45,6 +45,34 @@ describe("FeishuMedia mediaMaxMb enforcement", () => {
 		}
 	});
 
+	test("rejected oversized download does not leave the file behind in media-tmp", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "media-limit-"));
+		try {
+			const media = new FeishuMedia(mockClient(2 * 1024 * 1024), { mediaMaxMb: 1, dataDir: dir });
+			await expect(media.download("om_1", "file_key", "image")).rejects.toThrow(/too large/i);
+			const { readdirSync, existsSync } = await import("node:fs");
+			const tmp = join(dir, "media-tmp");
+			const left = existsSync(tmp) ? readdirSync(tmp) : [];
+			expect(left).toEqual([]);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	test("rejected oversized downloadToPath does not leave the file behind in incoming", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "media-limit-"));
+		try {
+			const media = new FeishuMedia(mockClient(2 * 1024 * 1024), { mediaMaxMb: 1, dataDir: dir });
+			await expect(media.downloadToPath("om_1", "file_key", "file", "big.bin")).rejects.toThrow(/too large/i);
+			const { readdirSync, existsSync } = await import("node:fs");
+			const inc = join(dir, "incoming");
+			const left = existsSync(inc) ? readdirSync(inc) : [];
+			expect(left).toEqual([]);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
 	test("download accepts a resource within the cap", async () => {
 		const dir = mkdtempSync(join(tmpdir(), "media-limit-"));
 		try {
