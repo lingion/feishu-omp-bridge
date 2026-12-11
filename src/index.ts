@@ -20,6 +20,7 @@ import { EventDedup } from "./dedup.ts";
 import { FeishuReply } from "./reply.ts";
 import { ConnectionSupervisor } from "./supervisor.ts";
 import { splitText } from "./chunking.ts";
+import { eventTokenValid } from "./verify.ts";
 
 
 /** Persisted per-chat model overrides, backed by the session store. */
@@ -129,6 +130,13 @@ class FeishuBridge {
 			encryptKey: this.cfg.encryptKey,
 		}).register({
 			"im.message.receive_v1": async (data) => {
+				// Bridge-side token gate: the SDK never compares verificationToken
+				// against the payload (WS invokes with needCheck:false), so wiring
+				// it into the dispatcher alone verifies nothing. Enforce it here.
+				if (!eventTokenValid(this.cfg.verificationToken, data)) {
+					console.error("[verify] event token mismatch; dropping");
+					return;
+				}
 				// At-least-once delivery: drop redelivered events (reconnect replay).
 				const dedupKey = readStr(data, "event_id") || data.message?.message_id || "";
 				if (this.inboundDedup.isDuplicate(dedupKey)) {
