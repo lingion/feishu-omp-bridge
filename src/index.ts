@@ -18,6 +18,7 @@ import { SenderResolver } from "./sender.ts";
 import { MessageBatcher, mergeBatched, type BatchedItem } from "./batcher.ts";
 import { EventDedup } from "./dedup.ts";
 import { FeishuReply } from "./reply.ts";
+import { ConnectionSupervisor } from "./supervisor.ts";
 import { splitText } from "./chunking.ts";
 
 
@@ -49,8 +50,10 @@ class FeishuBridge {
 	private readonly chatLocks = new ChatLocks();
 	private readonly cardDedup = new CardActionDedup();
 	private readonly inboundDedup = new EventDedup();
+	private supervisor!: ConnectionSupervisor;
 	private bot: BotIdentity = {};
 	private readonly events!: FeishuEvents;
+	private dispatcher!: lark.EventDispatcher;
 	private senderResolver!: SenderResolver;
 	private batcher!: MessageBatcher;
 	private readonly queues = new Map<string, Promise<void>>();
@@ -68,6 +71,23 @@ class FeishuBridge {
 			appSecret: cfg.appSecret,
 			domain: cfg.domainUrl,
 			loggerLevel: lark.LoggerLevel.info,
+			// Bound the WS handshake: without this a stuck DNS/proxy path hangs
+			// the connect attempt forever and the retry loop never advances.
+			handshakeTimeoutMs: 15_000,
+			// Liveness watchdog (seconds): a silently dead socket (NAT drop)
+			// emits no close event; without a pong watchdog the bridge would
+			// sit "connected" and receive nothing.
+			wsConfig: { pingTimeout: 30 },
+			onReady: () => this.supervisor?.notifyConnected(),
+			onReconnected: () => this.supervisor?.notifyConnected(),
+			onReconnecting: () => console.error("[ws] reconnecting…"),
+			onError: (err) => this.supervisor?.notifyTerminalFailure(err),
+		});
+		this.supervisor = new ConnectionSupervisor({
+			restart: async () => {
+				console.error("[ws-supervisor] restarting WS client");
+				await this.ws.start({ eventDispatcher: this.dispatcher! });
+			},
 		});
 		this.omp = new OmpSessionManager({ cwd: cfg.ompCwd, modelPattern: cfg.ompModel });
 		this.store = new SessionStore(cfg.sessionDbPath);
@@ -135,6 +155,7 @@ class FeishuBridge {
 			},
 		});
 
+		this.dispatcher = dispatcher;
 		console.info("feishu-omp bridge starting", {
 			domain: this.cfg.domain,
 			ompCwd: this.cfg.ompCwd,
@@ -142,7 +163,7 @@ class FeishuBridge {
 			groupPolicy: this.cfg.groupPolicy,
 			streaming: this.cfg.streaming.mode,
 		});
-		this.ws.start({ eventDispatcher: dispatcher });
+		await this.ws.start({ eventDispatcher: dispatcher });
 
 		process.once("SIGINT", () => void this.shutdown());
 		process.once("SIGTERM", () => void this.shutdown());
@@ -418,6 +439,7 @@ class FeishuBridge {
 
 	private async shutdown(): Promise<void> {
 		console.info("feishu-omp bridge shutting down…");
+		this.supervisor?.stop();
 		await this.omp.disposeAll();
 		this.store.close();
 		this.access.close();
