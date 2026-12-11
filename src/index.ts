@@ -10,15 +10,16 @@ import { scopeKey, isBotSender } from "./scope.ts";
 import { buildToolsetArg, anyToolsEnabled, installLarkMcp } from "./feishu-tools.ts";
 import { ChatLocks, CardActionDedup } from "./concurrency.ts";
 import { install as installService, uninstall as uninstallService } from "./service.ts";
-import { parsePostPayload, buildMarkdownPostPayload, parseForwardPayload, parseShareChatPayload } from "./rich.ts";
+import { parsePostPayload, parseForwardPayload, parseShareChatPayload } from "./rich.ts";
 import { FeishuEvents } from "./events.ts";
 import { hydrateBotIdentity, messageMentionsBot, type BotIdentity } from "./mentions.ts";
 import type { IncomingMessage } from "./types.ts";
 import { SenderResolver } from "./sender.ts";
 import { MessageBatcher, mergeBatched, type BatchedItem } from "./batcher.ts";
 import { EventDedup } from "./dedup.ts";
+import { FeishuReply } from "./reply.ts";
+import { splitText } from "./chunking.ts";
 
-const FEISHU_TEXT_LIMIT = 4000;
 
 /** Persisted per-chat model overrides, backed by the session store. */
 class ModelOverrideStore implements OverrideStore {
@@ -238,7 +239,7 @@ class FeishuBridge {
 			const { text, images } = mergeBatched(items);
 			await this.ensureSession(key);
 			const chatId = items[0]?.chatId ?? "";
-			const reply = new FeishuReply(this.client, chatId, this.cfg);
+			const reply = new FeishuReply(this.client, chatId, this.cfg, firstMsgId);
 			console.error(`[prompt] key=${key} batch=${items.length} model=${this.overrides.getModel(key) ?? this.cfg.ompModel ?? "(default)"}`);
 			const full = await this.omp.prompt(key, text, (delta) => reply.update(delta), images);
 			await reply.finish(full || "Turn complete.");
@@ -379,10 +380,17 @@ class FeishuBridge {
 	}
 
 	private async sendText(chatId: string, text: string): Promise<void> {
-		await this.client.im.v1.message.create({
-			params: { receive_id_type: "chat_id" },
-			data: { receive_id: chatId, content: JSON.stringify({ text }), msg_type: "text" },
+		// Long command output / pairing notices are split, never silently cut.
+		const chunks = splitText(text, {
+			limit: this.cfg.textChunkLimit,
+			mode: this.cfg.streaming.chunkMode,
 		});
+		for (const chunk of chunks) {
+			await this.client.im.v1.message.create({
+				params: { receive_id_type: "chat_id" },
+				data: { receive_id: chatId, content: JSON.stringify({ text: chunk }), msg_type: "text" },
+			});
+		}
 	}
 
 	/** Send an interactive card with a title + markdown body (used by events.notify). */
@@ -418,74 +426,6 @@ class FeishuBridge {
 	}
 }
 
-/** Streams omp text deltas into a Feishu card, editing it on a debounce. */
-class FeishuReply {
-	private cardMessageId: string | undefined;
-	private latest = "";
-	private rendered = "";
-	private timer: ReturnType<typeof setTimeout> | undefined;
-	private chain: Promise<void> = Promise.resolve();
-
-	constructor(
-		private readonly client: lark.Client,
-		private readonly chatId: string,
-		private readonly cfg: { streamIntervalMs: number; streaming: { mode: string }; replyInThread: string },
-		private readonly replyToMessageId?: string,
-	) {}
-	update(delta: string): void {
-		if (this.cfg.streaming.mode === "off") return; // one-shot mode: buffer only
-		this.latest += delta;
-		if (this.timer) return;
-		this.timer = setTimeout(() => {
-			this.timer = undefined;
-			this.chain = this.chain.then(() => this.flush()).catch((e) =>
-				console.warn("stream flush failed", e),
-			);
-		}, this.cfg.streamIntervalMs);
-	}
-
-	async finish(finalText: string): Promise<void> {
-		this.latest = finalText || this.latest || "Turn complete.";
-		if (this.timer) {
-			clearTimeout(this.timer);
-			this.timer = undefined;
-		}
-		await this.chain;
-		await this.flush();
-	}
-
-	private async flush(): Promise<void> {
-		const next = truncate(this.latest);
-		if (next === this.rendered) return;
-		if (!this.cardMessageId) {
-			const content = buildCardContent(next);
-			const res = this.replyToMessageId
-				? await this.client.im.v1.message.reply({
-						data: {
-							content,
-							msg_type: "interactive",
-							// replyInThread enabled: root reply creates a topic thread;
-							// subsequent group messages in that thread route to the same omp
-							// session via groupSessionScope: group_topic (scopeKey uses thread_id).
-							reply_in_thread: this.cfg.replyInThread === "enabled",
-						},
-						path: { message_id: this.replyToMessageId },
-					})
-				: await this.client.im.v1.message.create({
-						params: { receive_id_type: "chat_id" },
-						data: { receive_id: this.chatId, content, msg_type: "interactive" },
-					});
-			this.cardMessageId = res.data?.message_id;
-		} else {
-			await this.client.im.v1.message.patch({
-				data: { content: buildCardContent(next) },
-				path: { message_id: this.cardMessageId },
-			});
-		}
-		this.rendered = next;
-	}
-}
-
 /** Read a string field from an unknown event payload (type-safe, no any). */
 function readStr(obj: unknown, key: string): string {
 	return typeof obj === "object" && obj !== null && key in obj && typeof (obj as Record<string, unknown>)[key] === "string"
@@ -497,19 +437,6 @@ function readObj(obj: unknown, key: string): unknown {
 	return typeof obj === "object" && obj !== null && key in obj && typeof (obj as Record<string, unknown>)[key] === "object"
 		? (obj as Record<string, unknown>)[key]
 		: null;
-}
-
-function buildCardContent(text: string): string {
-	return JSON.stringify({
-		config: { wide_screen_mode: true },
-		header: { template: "blue", title: { content: "omp", tag: "plain_text" } },
-		elements: [{ tag: "markdown", content: text || "…" }],
-	});
-}
-
-function truncate(text: string): string {
-	const t = text.trim() || "…";
-	return t.length > FEISHU_TEXT_LIMIT ? `${t.slice(0, FEISHU_TEXT_LIMIT - 12)}\n\n*(truncated)*` : t;
 }
 
 async function main(): Promise<void> {
