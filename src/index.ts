@@ -215,7 +215,7 @@ class FeishuBridge {
 		let promptText = text || "(analyze this image)";
 		if (this.cfg.resolveSenderNames && openId) {
 			const name = await this.senderResolver.resolveName(openId);
-	this.batcher.add(key, { chatId: data.message.chat_id, messageId: data.message.message_id, text: promptText, images });
+			if (name && text) promptText = `[${name}]: ${promptText}`;
 		}
 		// Coalesce rapid messages into one omp turn (Hermes text batching).
 		this.batcher.add(key, { chatId: data.message.chat_id, messageId: data.message.message_id, text: promptText, images });
