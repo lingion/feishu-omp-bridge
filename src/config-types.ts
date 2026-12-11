@@ -63,6 +63,11 @@ export type FeishuConfig = {
 	connectionMode: "websocket" | "webhook";
 	defaultAccount: string;
 
+	// Event callback verification (optional for the authenticated WS transport;
+	// required for webhook mode). From the app console "Event Subscriptions".
+	verificationToken?: string;
+	encryptKey?: string;
+
 	// Access control
 	dmPolicy: DmPolicy;
 	allowFrom: string[];

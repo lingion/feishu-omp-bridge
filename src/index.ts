@@ -122,7 +122,12 @@ class FeishuBridge {
 		console.info("[feishu-tools] lark-mcp toolset:", toolset || "(none)");
 	}
 
-		const dispatcher = new lark.EventDispatcher({}).register({
+		const dispatcher = new lark.EventDispatcher({
+			// Verification token / encrypt key are honored when configured;
+			// the WS transport itself is authenticated, so these are optional.
+			verificationToken: this.cfg.verificationToken,
+			encryptKey: this.cfg.encryptKey,
+		}).register({
 			"im.message.receive_v1": async (data) => {
 				// At-least-once delivery: drop redelivered events (reconnect replay).
 				const dedupKey = readStr(data, "event_id") || data.message?.message_id || "";

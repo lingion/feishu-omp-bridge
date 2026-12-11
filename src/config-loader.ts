@@ -27,6 +27,12 @@ function applyEnvFallbacks(raw: FeishuConfig): void {
 	if (env.FEISHU_LARK_INTERNATIONAL === "1" && raw.domain === "feishu") {
 		raw.domain = "lark";
 	}
+	if (!raw.verificationToken && env.FEISHU_VERIFICATION_TOKEN) {
+		raw.verificationToken = env.FEISHU_VERIFICATION_TOKEN;
+	}
+	if (!raw.encryptKey && env.FEISHU_ENCRYPT_KEY) {
+		raw.encryptKey = env.FEISHU_ENCRYPT_KEY;
+	}
 }
 
 /** Minimal .env reader (shared with config.ts legacy path). */
@@ -125,6 +131,19 @@ function validate(cfg: FeishuConfig): void {
 	}
 	if (!["feishu", "lark"].includes(cfg.domain)) {
 		throw new Error(`domain must be "feishu" or "lark", got "${cfg.domain}"`);
+	}
+	if (cfg.connectionMode === "webhook") {
+		// Webhook mode is not implemented (the bridge only runs the WS transport).
+		// Fail loudly instead of silently starting a WS connection the operator
+		// did not ask for.
+		throw new Error(
+			'connectionMode "webhook" is not supported yet; use "websocket" (long connection)',
+		);
+	}
+	if (cfg.connectionMode === "websocket" && !cfg.verificationToken) {
+		console.error(
+			"[config] warning: verificationToken not set; event payloads are accepted without token verification (WS transport is authenticated, but setting the token adds defense in depth)",
+		);
 	}
 }
 
