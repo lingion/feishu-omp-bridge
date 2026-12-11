@@ -82,6 +82,26 @@ describe("ConnectionSupervisor", () => {
 		expect(delays.length).toBe(1);
 	});
 
+	test("pending restart keeps the process alive when no other handles remain", async () => {
+		// Terminal failure closes the SDK socket; if the backoff timer is
+		// unref'd the process exits before the restart ever fires — the exact
+		// silent-death the supervisor exists to prevent.
+		const script = `
+			import { ConnectionSupervisor } from "${import.meta.dir}/../src/supervisor.ts";
+			const sup = new ConnectionSupervisor({
+				restart: async () => { console.log("RESTART_FIRED"); process.exit(0); },
+				baseDelayMs: 100, maxDelayMs: 200, jitter: false,
+				log: () => {},
+			});
+			sup.notifyTerminalFailure(new Error("terminal"));
+		`;
+		const proc = Bun.spawn(["bun", "-e", script], { stdout: "pipe", stderr: "pipe" });
+		const out = await new Response(proc.stdout).text();
+		const code = await proc.exited;
+		expect(out).toContain("RESTART_FIRED");
+		expect(code).toBe(0);
+	}, 10_000);
+
 	test("stop() cancels a pending restart", async () => {
 		let restarts = 0;
 		const sup = new ConnectionSupervisor({

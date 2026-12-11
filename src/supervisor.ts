@@ -67,7 +67,10 @@ export class ConnectionSupervisor {
 				this.notifyTerminalFailure(e instanceof Error ? e : new Error(String(e)));
 			});
 		}, delay);
-		this.pendingTimer?.unref?.();
+		// Deliberately NOT unref'd: after a terminal failure the SDK socket is
+		// closed and this timer may be the only live handle. Unref'ing it lets
+		// the process exit before the restart fires — the silent death this
+		// supervisor exists to prevent. stop() clears it on shutdown.
 	}
 
 	/** Connection is healthy again: reset the backoff ladder. */
