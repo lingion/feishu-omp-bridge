@@ -73,9 +73,10 @@ export class MessageBatcher {
 		void this.onFlush(chatId, items).catch((e) => console.error("batch flush failed", e));
 	}
 
-	/** Flush everything (shutdown). */
+	/** Flush everything (shutdown). Iterates buffers, not timers: a buffer can
+	 * exist without a timer after a capacity flush race, and must not be lost. */
 	flushAll(): void {
-		for (const chatId of this.timers.keys()) this.flushNow(chatId);
+		for (const chatId of Array.from(this.buffers.keys())) this.flushNow(chatId);
 	}
 
 	private schedule(chatId: string, lastChunkLen: number, hasMedia?: boolean): void {
