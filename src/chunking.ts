@@ -44,16 +44,41 @@ export function splitText(text: string, opts: ChunkOptions): string[] {
 	if (limit <= 0) throw new Error("chunk limit must be positive");
 	if (text.length <= limit) return [text];
 
-	const raw: string[] = [];
+	// Fence balancing happens DURING splitting, not after: the reopen prefix
+	// and the closing marker must fit inside the limit, so each raw piece is
+	// cut against a budget that reserves room for them. (Post-hoc balancing
+	// produced chunks longer than `limit`, which the platform rejects.)
+	const out: string[] = [];
 	let rest = text;
-	while (rest.length > limit) {
+	let openFence: string | null = null;
+	while (rest.length > 0) {
+		const prefix = openFence ? `${openFence}\n` : "";
+		// Worst-case suffix: "\n" + "~~~" (longest closing marker) = 4 chars.
+		const budget = limit - prefix.length - 4;
+		if (budget < 1) {
+			throw new Error("chunk limit too small to fit fence markers");
+		}
 		const cut =
-			mode === "newline" ? splitAtBoundary(rest, limit) : hardCut(rest, limit);
-		raw.push(rest.slice(0, cut));
+			rest.length <= budget
+				? rest.length
+				: mode === "newline"
+					? splitAtBoundary(rest, budget)
+					: hardCut(rest, budget);
+		const piece = rest.slice(0, cut);
+		const stillOpen = scanFences(piece, openFence);
+		let body = prefix + piece;
+		if (stillOpen !== null) {
+			const marker = stillOpen.startsWith("~~~") ? "~~~" : "```";
+			// End the chunk on a newline before the closing marker.
+			body = `${body.replace(/\n?$/, "\n")}${marker}`;
+			openFence = stillOpen;
+		} else {
+			openFence = null;
+		}
+		out.push(body);
 		rest = rest.slice(cut);
 	}
-	if (rest.length > 0 || raw.length === 0) raw.push(rest);
-	return balanceFences(raw);
+	return out.length > 0 ? out : [""];
 }
 
 /** Hard cut at the limit without splitting a surrogate pair. */
@@ -62,29 +87,6 @@ function hardCut(text: string, limit: number): number {
 	const code = text.charCodeAt(cut - 1);
 	if (code >= 0xd800 && code <= 0xdbff) cut -= 1;
 	return Math.max(1, cut);
-}
-
-/**
- * Track fence state across chunks. A chunk that ends inside an open fence
- * gets a closing fence appended; the next chunk gets the same opening fence
- * prepended. Result: every chunk renders as valid markdown independently.
- */
-function balanceFences(chunks: string[]): string[] {
-	const out: string[] = [];
-	let openFence: string | null = null; // the opening line, e.g. "```ts"
-	for (const chunk of chunks) {
-		let body = openFence ? `${openFence}\n${chunk}` : chunk;
-		const stillOpen = scanFences(chunk, openFence);
-		if (stillOpen !== null) {
-			const marker = stillOpen.startsWith("~~~") ? "~~~" : "```";
-			body = `${body.replace(/\n?$/, "\n")}${marker}`;
-			openFence = stillOpen;
-		} else {
-			openFence = null;
-		}
-		out.push(body);
-	}
-	return out;
 }
 
 /**

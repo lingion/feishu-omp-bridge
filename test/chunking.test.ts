@@ -56,6 +56,23 @@ describe("splitAtBoundary", () => {
 		}
 	});
 
+	test("fenced code in length mode (the default): balancing must not push chunks over the limit", () => {
+		const code = "```ts\n" + "const a = 1;\n".repeat(400) + "```";
+		const chunks = splitText(code, { limit: 2000, mode: "length" });
+		expect(chunks.length).toBeGreaterThan(1);
+		for (const c of chunks) {
+			expect(c.length).toBeLessThanOrEqual(2000);
+			const fences = (c.match(/^```/gm) ?? []).length;
+			expect(fences % 2).toBe(0);
+		}
+	});
+
+	test("fenced code in newline mode: every chunk stays within the limit", () => {
+		const code = "```ts\n" + "const a = 1;\n".repeat(400) + "```";
+		const chunks = splitText(code, { limit: 2000, mode: "newline" });
+		for (const c of chunks) expect(c.length).toBeLessThanOrEqual(2000);
+	});
+
 	test("empty text yields one empty chunk (callers decide placeholder)", () => {
 		expect(splitText("", { limit: 100, mode: "length" })).toEqual([""]);
 	});
