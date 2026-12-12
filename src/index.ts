@@ -19,8 +19,8 @@ import { MessageBatcher, mergeBatched, type BatchedItem } from "./batcher.ts";
 import { EventDedup } from "./dedup.ts";
 import { FeishuReply } from "./reply.ts";
 import { ConnectionSupervisor } from "./supervisor.ts";
-import { splitText } from "./chunking.ts";
 import { eventTokenValid } from "./verify.ts";
+import { sendTextOut } from "./outbound.ts";
 
 
 /** Persisted per-chat model overrides, backed by the session store. */
@@ -432,16 +432,8 @@ class FeishuBridge {
 
 	private async sendText(chatId: string, text: string): Promise<void> {
 		// Long command output / pairing notices are split, never silently cut.
-		const chunks = splitText(text, {
-			limit: this.cfg.textChunkLimit,
-			mode: this.cfg.streaming.chunkMode,
-		});
-		for (const chunk of chunks) {
-			await this.client.im.v1.message.create({
-				params: { receive_id_type: "chat_id" },
-				data: { receive_id: chatId, content: JSON.stringify({ text: chunk }), msg_type: "text" },
-			});
-		}
+		// renderMode routing lives in sendTextOut (auto/raw = text, card = markdown card).
+		await sendTextOut(this.client, chatId, this.cfg, text);
 	}
 
 	/** Send an interactive card with a title + markdown body (used by events.notify). */
