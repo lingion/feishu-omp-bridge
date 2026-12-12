@@ -1,5 +1,5 @@
 import type * as lark from "@larksuiteoapi/node-sdk";
-import { writeFile, readFile, mkdir } from "node:fs/promises";
+import { writeFile, readFile, mkdir, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { randomBytes } from "node:crypto";
@@ -46,6 +46,14 @@ export class FeishuMedia {
 		await mkdir(this.tmpDir, { recursive: true });
 		await res.writeFile(path);
 		const buf = await readFile(path);
+		try {
+			this.enforceSizeLimit(buf.length, fileKey);
+		} catch (err) {
+			// Rejected downloads must not accumulate on disk: the file was
+			// already written before the cap check, so remove it on rejection.
+			await unlink(path).catch(() => {});
+			throw err;
+		}
 		const data = buf.toString("base64");
 		// messageResource doesn't return content-type; sniff from bytes / extension.
 		const mimeType = sniffMime(fileKey, buf);
@@ -73,7 +81,23 @@ export class FeishuMedia {
 		const path = join(incomingDir, `${randomBytes(4).toString("hex")}-${safeName}`);
 		await res.writeFile(path);
 		const buf = await readFile(path);
+		try {
+			this.enforceSizeLimit(buf.length, safeName);
+		} catch (err) {
+			await unlink(path).catch(() => {});
+			throw err;
+		}
 		return { path, fileName: safeName, mimeType: sniffMime(safeName, buf) };
+	}
+
+	/** Reject downloads beyond the configured mediaMaxMb cap (was never enforced). */
+	private enforceSizeLimit(bytes: number, name: string): void {
+		const maxBytes = this.cfg.mediaMaxMb * 1024 * 1024;
+		if (bytes > maxBytes) {
+			throw new Error(
+				`attachment ${name} too large: ${(bytes / 1024 / 1024).toFixed(1)} MiB > mediaMaxMb=${this.cfg.mediaMaxMb}`,
+			);
+		}
 	}
 
 	/**
@@ -174,24 +198,28 @@ export class FeishuMedia {
 
 	/** Remove the typing reaction once the turn completes. */
 	async clearTyping(messageId: string): Promise<void> {
-		// List reactions, find our 👀, delete it. Simplified: try by listing.
+		// List OK reactions and delete ONLY the bot's own (operator_type "app").
+		// Deleting every OK reaction would wipe human users' reactions too.
 		try {
 			const list = await this.client.im.v1.messageReaction.list({
 				params: { page_size: 50, reaction_type: TYPING_EMOJI },
 				path: { message_id: messageId },
 			});
-			const items = (list.data?.items ?? []) as Array<{ reaction_id?: string }>;
+			const items = (list.data?.items ?? []) as Array<{
+				reaction_id?: string;
+				operator?: { operator_type?: string };
+			}>;
 			await Promise.all(
-				items.map((it) =>
-					it.reaction_id
-						? this.client.im.v1.messageReaction.delete({
-								path: {
-									message_id: messageId,
-									reaction_id: it.reaction_id,
-								},
-							})
-						: Promise.resolve(),
-				),
+				items
+					.filter((it) => it.reaction_id && it.operator?.operator_type === "app")
+					.map((it) =>
+						this.client.im.v1.messageReaction.delete({
+							path: {
+								message_id: messageId,
+								reaction_id: it.reaction_id!,
+							},
+						}),
+					),
 			);
 		} catch {
 			// best-effort

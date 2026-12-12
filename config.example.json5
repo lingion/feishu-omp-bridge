@@ -12,9 +12,16 @@
   appSecret: "",
   domain: "feishu", // "feishu" | "lark"
 
-  // Event transport. WebSocket needs no public URL; webhook does.
+  // Event transport. Only "websocket" (long connection) is implemented;
+  // "webhook" is rejected at startup until implemented.
   connectionMode: "websocket",
   defaultAccount: "default",
+
+  // Event callback verification (app console → Events & Callbacks).
+  // Optional for the authenticated WS transport (defense in depth);
+  // env fallbacks: FEISHU_VERIFICATION_TOKEN / FEISHU_ENCRYPT_KEY.
+  // verificationToken: "",
+  // encryptKey: "",
 
   // ── Access control ──────────────────────────────────────────────────────
   // Who can DM the bot.

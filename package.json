@@ -9,6 +9,7 @@
     "service:install": "bun run src/index.ts service install",
     "service:uninstall": "bun run src/index.ts service uninstall",
     "typecheck": "tsc --noEmit",
+    "test": "bun test",
     "register-app": "bun run src/onboard.ts"
   },
   "dependencies": {

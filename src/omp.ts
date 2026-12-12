@@ -5,6 +5,7 @@ import {
 	SessionManager,
 	type AgentSession,
 } from "@oh-my-pi/pi-coding-agent";
+import { resolveModelPattern } from "./model-pattern.ts";
 
 export type OmpOptions = {
 	cwd: string;
@@ -93,6 +94,7 @@ export class OmpSessionManager {
 	): Promise<string> {
 		const session = this.sessions.get(scopeKey);
 		if (!session) throw new Error(`no active omp session for ${scopeKey}`);
+		await this.applyLiveModelOverride(scopeKey, session);
 		let full = "";
 		const unsubscribe = session.subscribe((event) => {
 			if (
@@ -116,10 +118,32 @@ export class OmpSessionManager {
 	return full;
 	}
 
-	/** Per-scope model override (set/clear by /model). Affects next create/resume. */
+	/** Per-scope model override (set/clear by /model). Affects next create/resume
+	 * and is applied to a live session before each prompt (see prompt()). */
 	setModel(scopeKey: string, model: string | undefined): void {
 		if (model) this.modelOverrides.set(scopeKey, model);
 		else this.modelOverrides.delete(scopeKey);
+	}
+
+	/**
+	 * Apply the stored override to a LIVE session. Without this, /model on a
+	 * chat with an active session was a silent no-op until /reset: resume()
+	 * returns the cached session and create() never runs again.
+	 */
+	private async applyLiveModelOverride(scopeKey: string, session: AgentSession): Promise<void> {
+		const pattern = this.modelOverrides.get(scopeKey);
+		if (!pattern) return;
+		const { modelRegistry } = await shared;
+		const model = resolveModelPattern(modelRegistry.getAvailable(), pattern);
+		if (!model) {
+			console.warn(`[model] override "${pattern}" matched no available model; keeping current`);
+			return;
+		}
+		try {
+			await session.setModelTemporary(model);
+		} catch (err) {
+			console.warn(`[model] live switch to "${pattern}" failed:`, String(err).slice(0, 160));
+		}
 	}
 	getModel(scopeKey: string): string | undefined {
 		return this.modelOverrides.get(scopeKey) ?? this.options.modelPattern;

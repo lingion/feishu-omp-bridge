@@ -10,14 +10,18 @@ import { scopeKey, isBotSender } from "./scope.ts";
 import { buildToolsetArg, anyToolsEnabled, installLarkMcp } from "./feishu-tools.ts";
 import { ChatLocks, CardActionDedup } from "./concurrency.ts";
 import { install as installService, uninstall as uninstallService } from "./service.ts";
-import { parsePostPayload, buildMarkdownPostPayload, parseForwardPayload, parseShareChatPayload } from "./rich.ts";
+import { parsePostPayload, parseForwardPayload, parseShareChatPayload } from "./rich.ts";
 import { FeishuEvents } from "./events.ts";
 import { hydrateBotIdentity, messageMentionsBot, type BotIdentity } from "./mentions.ts";
 import type { IncomingMessage } from "./types.ts";
 import { SenderResolver } from "./sender.ts";
 import { MessageBatcher, mergeBatched, type BatchedItem } from "./batcher.ts";
+import { EventDedup } from "./dedup.ts";
+import { FeishuReply } from "./reply.ts";
+import { ConnectionSupervisor } from "./supervisor.ts";
+import { splitText } from "./chunking.ts";
+import { eventTokenValid } from "./verify.ts";
 
-const FEISHU_TEXT_LIMIT = 4000;
 
 /** Persisted per-chat model overrides, backed by the session store. */
 class ModelOverrideStore implements OverrideStore {
@@ -46,8 +50,11 @@ class FeishuBridge {
 	private readonly overrides: ModelOverrideStore;
 	private readonly chatLocks = new ChatLocks();
 	private readonly cardDedup = new CardActionDedup();
+	private readonly inboundDedup = new EventDedup();
+	private supervisor!: ConnectionSupervisor;
 	private bot: BotIdentity = {};
 	private readonly events!: FeishuEvents;
+	private dispatcher!: lark.EventDispatcher;
 	private senderResolver!: SenderResolver;
 	private batcher!: MessageBatcher;
 	private readonly queues = new Map<string, Promise<void>>();
@@ -65,6 +72,23 @@ class FeishuBridge {
 			appSecret: cfg.appSecret,
 			domain: cfg.domainUrl,
 			loggerLevel: lark.LoggerLevel.info,
+			// Bound the WS handshake: without this a stuck DNS/proxy path hangs
+			// the connect attempt forever and the retry loop never advances.
+			handshakeTimeoutMs: 15_000,
+			// Liveness watchdog (seconds): a silently dead socket (NAT drop)
+			// emits no close event; without a pong watchdog the bridge would
+			// sit "connected" and receive nothing.
+			wsConfig: { pingTimeout: 30 },
+			onReady: () => this.supervisor?.notifyConnected(),
+			onReconnected: () => this.supervisor?.notifyConnected(),
+			onReconnecting: () => console.error("[ws] reconnecting…"),
+			onError: (err) => this.supervisor?.notifyTerminalFailure(err),
+		});
+		this.supervisor = new ConnectionSupervisor({
+			restart: async () => {
+				console.error("[ws-supervisor] restarting WS client");
+				await this.ws.start({ eventDispatcher: this.dispatcher! });
+			},
 		});
 		this.omp = new OmpSessionManager({ cwd: cfg.ompCwd, modelPattern: cfg.ompModel });
 		this.store = new SessionStore(cfg.sessionDbPath);
@@ -99,8 +123,26 @@ class FeishuBridge {
 		console.info("[feishu-tools] lark-mcp toolset:", toolset || "(none)");
 	}
 
-		const dispatcher = new lark.EventDispatcher({}).register({
+		const dispatcher = new lark.EventDispatcher({
+			// Verification token / encrypt key are honored when configured;
+			// the WS transport itself is authenticated, so these are optional.
+			verificationToken: this.cfg.verificationToken,
+			encryptKey: this.cfg.encryptKey,
+		}).register({
 			"im.message.receive_v1": async (data) => {
+				// Bridge-side token gate: the SDK never compares verificationToken
+				// against the payload (WS invokes with needCheck:false), so wiring
+				// it into the dispatcher alone verifies nothing. Enforce it here.
+				if (!eventTokenValid(this.cfg.verificationToken, data)) {
+					console.error("[verify] event token mismatch; dropping");
+					return;
+				}
+				// At-least-once delivery: drop redelivered events (reconnect replay).
+				const dedupKey = readStr(data, "event_id") || data.message?.message_id || "";
+				if (this.inboundDedup.isDuplicate(dedupKey)) {
+					console.error(`[dedup] duplicate event dropped key=${dedupKey}`);
+					return;
+				}
 				this.enqueue(data).catch((e) => console.error("handle failed", e));
 			},
 			// swallow reaction events from our own typing indicator
@@ -126,6 +168,7 @@ class FeishuBridge {
 			},
 		});
 
+		this.dispatcher = dispatcher;
 		console.info("feishu-omp bridge starting", {
 			domain: this.cfg.domain,
 			ompCwd: this.cfg.ompCwd,
@@ -133,7 +176,7 @@ class FeishuBridge {
 			groupPolicy: this.cfg.groupPolicy,
 			streaming: this.cfg.streaming.mode,
 		});
-		this.ws.start({ eventDispatcher: dispatcher });
+		await this.ws.start({ eventDispatcher: dispatcher });
 
 		process.once("SIGINT", () => void this.shutdown());
 		process.once("SIGTERM", () => void this.shutdown());
@@ -196,6 +239,7 @@ class FeishuBridge {
 		if (text.startsWith("/")) {
 			const routed = await this.commands.route(text, {
 				chatId: data.message.chat_id,
+				sessionKey: key,
 				openId,
 				args: "",
 				reply: (t) => this.sendText(data.message.chat_id, t),
@@ -215,7 +259,7 @@ class FeishuBridge {
 		let promptText = text || "(analyze this image)";
 		if (this.cfg.resolveSenderNames && openId) {
 			const name = await this.senderResolver.resolveName(openId);
-	this.batcher.add(key, { chatId: data.message.chat_id, messageId: data.message.message_id, text: promptText, images });
+			if (name && text) promptText = `[${name}]: ${promptText}`;
 		}
 		// Coalesce rapid messages into one omp turn (Hermes text batching).
 		this.batcher.add(key, { chatId: data.message.chat_id, messageId: data.message.message_id, text: promptText, images });
@@ -226,19 +270,35 @@ class FeishuBridge {
 		if (this.cfg.typingIndicator && firstMsgId) {
 			void this.media.typing(firstMsgId);
 		}
-		await this.chatLocks.run(key, async () => {
-			const { text, images } = mergeBatched(items);
-			await this.ensureSession(key);
-			const chatId = items[0]?.chatId ?? "";
-			const reply = new FeishuReply(this.client, chatId, this.cfg);
-			console.error(`[prompt] key=${key} batch=${items.length} model=${this.overrides.getModel(key) ?? this.cfg.ompModel ?? "(default)"}`);
-			const full = await this.omp.prompt(key, text, (delta) => reply.update(delta), images);
-			await reply.finish(full || "Turn complete.");
-			console.error(`[reply] key=${key} len=${full.length}c preview=${JSON.stringify(full.slice(0, 120))}`);
-		});
-		// Clear typing after batch turn completes.
-		if (this.cfg.typingIndicator && firstMsgId) {
-			void this.media.clearTyping(firstMsgId);
+		try {
+			await this.chatLocks.run(key, async () => {
+				const { text, images } = mergeBatched(items);
+				// Apply the persisted per-chat /model override before create/resume.
+				this.omp.setModel(key, this.overrides.getModel(key));
+				await this.ensureSession(key);
+				const chatId = items[0]?.chatId ?? "";
+				const reply = new FeishuReply(this.client, chatId, this.cfg, firstMsgId);
+				console.error(`[prompt] key=${key} batch=${items.length} model=${this.overrides.getModel(key) ?? this.cfg.ompModel ?? "(default)"}`);
+				const full = await this.omp.prompt(key, text, (delta) => reply.update(delta), images);
+				const finalText = full || "Turn complete.";
+				// At-least-once durability: record before sending, confirm after.
+				const ledgerId = this.cfg.deliveryLedger ? this.ledger.enqueue(chatId, finalText) : null;
+				try {
+					await reply.finish(finalText);
+				} catch (err) {
+					// Mid-send failure is ambiguous: mark recovered so the next boot
+					// redelivers with a "may be a duplicate" prefix.
+					if (ledgerId !== null) this.ledger.markRecovered(ledgerId);
+					throw err;
+				}
+				if (ledgerId !== null) this.ledger.markDelivered(ledgerId);
+				console.error(`[reply] key=${key} len=${full.length}c preview=${JSON.stringify(full.slice(0, 120))}`);
+			});
+		} finally {
+			// Clear typing even when the turn failed (previously leaked on error).
+			if (this.cfg.typingIndicator && firstMsgId) {
+				void this.media.clearTyping(firstMsgId);
+			}
 		}
 	}
 
@@ -371,10 +431,17 @@ class FeishuBridge {
 	}
 
 	private async sendText(chatId: string, text: string): Promise<void> {
-		await this.client.im.v1.message.create({
-			params: { receive_id_type: "chat_id" },
-			data: { receive_id: chatId, content: JSON.stringify({ text }), msg_type: "text" },
+		// Long command output / pairing notices are split, never silently cut.
+		const chunks = splitText(text, {
+			limit: this.cfg.textChunkLimit,
+			mode: this.cfg.streaming.chunkMode,
 		});
+		for (const chunk of chunks) {
+			await this.client.im.v1.message.create({
+				params: { receive_id_type: "chat_id" },
+				data: { receive_id: chatId, content: JSON.stringify({ text: chunk }), msg_type: "text" },
+			});
+		}
 	}
 
 	/** Send an interactive card with a title + markdown body (used by events.notify). */
@@ -394,87 +461,30 @@ class FeishuBridge {
 		const pending = this.ledger.pendingRedelivery();
 		for (const row of pending) {
 			const text = row.recovered ? `♻️ Recovered reply (may be a duplicate):\n${row.text}` : row.text;
-			await this.sendText(row.chatId, text);
-			this.ledger.markDelivered(row.id);
+			try {
+				await this.sendText(row.chatId, text);
+				this.ledger.markDelivered(row.id);
+			} catch (err) {
+				// Leave the row pending so the next boot retries; previously one
+				// failed redelivery aborted the whole loop and stranded the rest.
+				console.error(`[ledger] redelivery failed for row ${row.id}, will retry next boot`, err);
+			}
 		}
 		if (pending.length > 0) console.info(`[ledger] redelivered ${pending.length} orphaned replies`);
 	}
 
 	private async shutdown(): Promise<void> {
 		console.info("feishu-omp bridge shutting down…");
+		this.supervisor?.stop();
+		// Flush buffered inbound messages so a graceful restart does not drop
+		// them, and WAIT for the resulting turns: exiting mid-flush would close
+		// the ledger/store under a running turn and lose the reply anyway.
+		await this.batcher.flushAll();
 		await this.omp.disposeAll();
 		this.store.close();
 		this.access.close();
 		if (this.cfg.deliveryLedger) this.ledger.close();
 		process.exit(0);
-	}
-}
-
-/** Streams omp text deltas into a Feishu card, editing it on a debounce. */
-class FeishuReply {
-	private cardMessageId: string | undefined;
-	private latest = "";
-	private rendered = "";
-	private timer: ReturnType<typeof setTimeout> | undefined;
-	private chain: Promise<void> = Promise.resolve();
-
-	constructor(
-		private readonly client: lark.Client,
-		private readonly chatId: string,
-		private readonly cfg: { streamIntervalMs: number; streaming: { mode: string }; replyInThread: string },
-		private readonly replyToMessageId?: string,
-	) {}
-	update(delta: string): void {
-		if (this.cfg.streaming.mode === "off") return; // one-shot mode: buffer only
-		this.latest += delta;
-		if (this.timer) return;
-		this.timer = setTimeout(() => {
-			this.timer = undefined;
-			this.chain = this.chain.then(() => this.flush()).catch((e) =>
-				console.warn("stream flush failed", e),
-			);
-		}, this.cfg.streamIntervalMs);
-	}
-
-	async finish(finalText: string): Promise<void> {
-		this.latest = finalText || this.latest || "Turn complete.";
-		if (this.timer) {
-			clearTimeout(this.timer);
-			this.timer = undefined;
-		}
-		await this.chain;
-		await this.flush();
-	}
-
-	private async flush(): Promise<void> {
-		const next = truncate(this.latest);
-		if (next === this.rendered) return;
-		if (!this.cardMessageId) {
-			const content = buildCardContent(next);
-			const res = this.replyToMessageId
-				? await this.client.im.v1.message.reply({
-						data: {
-							content,
-							msg_type: "interactive",
-							// replyInThread enabled: root reply creates a topic thread;
-							// subsequent group messages in that thread route to the same omp
-							// session via groupSessionScope: group_topic (scopeKey uses thread_id).
-							reply_in_thread: this.cfg.replyInThread === "enabled",
-						},
-						path: { message_id: this.replyToMessageId },
-					})
-				: await this.client.im.v1.message.create({
-						params: { receive_id_type: "chat_id" },
-						data: { receive_id: this.chatId, content, msg_type: "interactive" },
-					});
-			this.cardMessageId = res.data?.message_id;
-		} else {
-			await this.client.im.v1.message.patch({
-				data: { content: buildCardContent(next) },
-				path: { message_id: this.cardMessageId },
-			});
-		}
-		this.rendered = next;
 	}
 }
 
@@ -489,19 +499,6 @@ function readObj(obj: unknown, key: string): unknown {
 	return typeof obj === "object" && obj !== null && key in obj && typeof (obj as Record<string, unknown>)[key] === "object"
 		? (obj as Record<string, unknown>)[key]
 		: null;
-}
-
-function buildCardContent(text: string): string {
-	return JSON.stringify({
-		config: { wide_screen_mode: true },
-		header: { template: "blue", title: { content: "omp", tag: "plain_text" } },
-		elements: [{ tag: "markdown", content: text || "…" }],
-	});
-}
-
-function truncate(text: string): string {
-	const t = text.trim() || "…";
-	return t.length > FEISHU_TEXT_LIMIT ? `${t.slice(0, FEISHU_TEXT_LIMIT - 12)}\n\n*(truncated)*` : t;
 }
 
 async function main(): Promise<void> {
