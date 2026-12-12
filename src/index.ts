@@ -21,6 +21,7 @@ import { FeishuReply } from "./reply.ts";
 import { ConnectionSupervisor } from "./supervisor.ts";
 import { eventTokenValid } from "./verify.ts";
 import { sendTextOut } from "./outbound.ts";
+import { pairingList, pairingApprove } from "./pairing-cli.ts";
 
 
 /** Persisted per-chat model overrides, backed by the session store. */
@@ -494,8 +495,22 @@ function readObj(obj: unknown, key: string): unknown {
 }
 
 async function main(): Promise<void> {
-	// `bridge service install|uninstall` manages the launchd agent.
 	const sub = process.argv[2];
+	// `bridge pairing list|approve <code>` manages DM pairing approvals.
+	// Shares pairing.db with a running bridge (short sqlite transactions).
+	if (sub === "pairing") {
+		const action = process.argv[3];
+		const cfg = loadConfig();
+		if (action === "list") {
+			process.exit(pairingList(cfg));
+		} else if (action === "approve") {
+			process.exit(pairingApprove(cfg, process.argv[4]));
+		} else {
+			console.log("usage: bun run src/index.ts pairing [list|approve <code>]");
+			process.exit(1);
+		}
+	}
+	// `bridge service install|uninstall` manages the launchd agent.
 	if (sub === "service") {
 		const action = process.argv[3];
 		const bun = process.argv[0];
