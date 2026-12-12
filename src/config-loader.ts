@@ -71,6 +71,8 @@ const defaults: FeishuConfig = {
 	appSecret: "",
 	domain: "feishu",
 	connectionMode: "websocket",
+	webhookPort: 3000,
+	webhookPath: "/feishu/events",
 	defaultAccount: "default",
 	dmPolicy: "allowlist",
 	allowFrom: [],
@@ -132,13 +134,25 @@ function validate(cfg: FeishuConfig): void {
 	if (!["feishu", "lark"].includes(cfg.domain)) {
 		throw new Error(`domain must be "feishu" or "lark", got "${cfg.domain}"`);
 	}
-	if (cfg.connectionMode === "webhook") {
-		// Webhook mode is not implemented (the bridge only runs the WS transport).
-		// Fail loudly instead of silently starting a WS connection the operator
-		// did not ask for.
+	if (!["websocket", "webhook"].includes(cfg.connectionMode)) {
 		throw new Error(
-			'connectionMode "webhook" is not supported yet; use "websocket" (long connection)',
+			`connectionMode must be "websocket" or "webhook", got "${cfg.connectionMode}"`,
 		);
+	}
+	if (cfg.connectionMode === "webhook") {
+		// Unlike the authenticated WS transport, a plain HTTP listener has no
+		// transport-level authentication: the verification token is mandatory.
+		if (!cfg.verificationToken) {
+			throw new Error(
+				'connectionMode "webhook" requires verificationToken (HTTP callbacks are unauthenticated without it)',
+			);
+		}
+		if (!Number.isInteger(cfg.webhookPort) || cfg.webhookPort < 0 || cfg.webhookPort > 65535) {
+			throw new Error(`webhookPort must be an integer in [0, 65535], got ${cfg.webhookPort}`);
+		}
+		if (!cfg.webhookPath.startsWith("/")) {
+			throw new Error(`webhookPath must start with "/", got "${cfg.webhookPath}"`);
+		}
 	}
 	if (cfg.connectionMode === "websocket" && !cfg.verificationToken) {
 		console.error(

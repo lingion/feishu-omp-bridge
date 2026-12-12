@@ -68,6 +68,11 @@ export type FeishuConfig = {
 	verificationToken?: string;
 	encryptKey?: string;
 
+	// Webhook transport (connectionMode: "webhook"): local HTTP listener for
+	// Feishu event callbacks. Defaults: port 3000, path /feishu/events.
+	webhookPort: number;
+	webhookPath: string;
+
 	// Access control
 	dmPolicy: DmPolicy;
 	allowFrom: string[];
