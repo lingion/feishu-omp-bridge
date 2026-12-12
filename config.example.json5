@@ -12,13 +12,18 @@
   appSecret: "",
   domain: "feishu", // "feishu" | "lark"
 
-  // Event transport. Only "websocket" (long connection) is implemented;
-  // "webhook" is rejected at startup until implemented.
+  // Event transport: "websocket" (long connection, default) or "webhook"
+  // (local HTTP listener for event callbacks). Webhook mode REQUIRES
+  // verificationToken; plaintext and AES-encrypted payloads are supported
+  // (set encryptKey for encryption).
   connectionMode: "websocket",
+  webhookPort: 3000,             // webhook mode only: HTTP listen port
+  webhookPath: "/feishu/events", // webhook mode only: callback URL path
   defaultAccount: "default",
 
   // Event callback verification (app console → Events & Callbacks).
   // Optional for the authenticated WS transport (defense in depth);
+  // REQUIRED for webhook mode.
   // env fallbacks: FEISHU_VERIFICATION_TOKEN / FEISHU_ENCRYPT_KEY.
   // verificationToken: "",
   // encryptKey: "",
@@ -52,6 +57,10 @@
 
   // ── Notifications + rendering ───────────────────────────────────────────
   reactionNotifications: "own", // off | own | all
+  // Outbound rendering: auto = smart interactive-card rendering (default,
+  // unchanged); raw = plain text messages (no cards, streaming appends
+  // messages instead of patching); card = interactive markdown cards,
+  // including notices (command output / pairing / redelivery).
   renderMode: "auto",           // auto | raw | card
   streaming: {
     mode: "partial",            // partial (card updates) | off (one message)

@@ -45,6 +45,9 @@ omp createAgentSession SDK → omp coding agent
 | 能力 | 对照来源 |
 |---|---|
 | 机器人私聊 + 群聊（WSClient 长连接） | OpenClaw / Hermes |
+| Webhook 传输（`connectionMode: "webhook"`，本地 HTTP 事件回调） | OpenClaw `connectionMode` |
+| `renderMode`: auto / raw / card 出站渲染 | OpenClaw `renderMode` |
+| 配对审批 CLI（`pairing list` / `pairing approve <code>`） | OpenClaw pairing |
 | 流式卡片回复（debounced patch） | Hermes `flush` |
 | 接收**图片** → omp ImageAttachment | Hermes `_download_feishu_image` |
 | 接收 **.txt/.md** 文件 — 内容 inline（<64 KiB） | Hermes `_maybe_extract_text_document` |
@@ -155,6 +158,7 @@ bun run service:install
 ```json5
 {
   domain: "feishu",  // 国际版用 "lark"
+  connectionMode: "websocket", // 或 "webhook"（本地 HTTP 事件回调）
   dmPolicy: "allowlist",
   allowFrom: ["ou_xxx"],
   groupPolicy: "allowlist",
@@ -163,10 +167,44 @@ bun run service:install
   groupSessionScope: "group",
   ompCwd: "/Users/你/项目",
   ompModel: null,     // 固定模型，如 "anthropic/claude-sonnet-4"
+  renderMode: "auto", // auto | raw | card（见下）
   streaming: { mode: "partial", chunkMode: "length" },
   deliveryLedger: true,
   tools: { doc: true, chat: true, wiki: true, drive: true, bitable: true },
 }
+```
+
+### renderMode（出站渲染）
+
+| 模式 | Agent 回复 | 通知类消息（命令输出 / 配对提示 / 台账重投） |
+|---|---|---|
+| `auto`（默认） | 交互式 markdown 卡片，debounced patch 流式更新 — 行为与既往完全一致 | 纯文本消息 |
+| `raw` | 纯文本直发；文本消息不支持 patch，流式改为逐条追加新消息而非改卡片 | 纯文本消息 |
+| `card` | 交互式 markdown 卡片（同 auto） | 升级为交互式 markdown 卡片 |
+
+### connectionMode（事件传输）
+
+| | `websocket`（默认） | `webhook` |
+|---|---|---|
+| 传输 | 飞书 WSClient 长连接 | 本地 HTTP 监听（`Bun.serve`） |
+| `verificationToken` | 可选（传输层已鉴权，纵深防御） | **必填** — 缺失则启动报错 |
+| URL verification challenge | 不适用 | 回显，明文与加密均支持 |
+| `encryptKey`（AES-256-CBC） | 支持 | 支持；未配置 key 却收到加密载荷时显式拒绝（400） |
+| `X-Lark-Signature` 请求头校验 | 未实装 | 未实装 — 鉴权闸门为 verificationToken 比对 |
+| 端口 / 路径 | 不适用 | `webhookPort`（默认 `3000`）/ `webhookPath`（默认 `"/feishu/events"`） |
+
+webhook 模式不会建立 WS 长连接。把开放平台事件订阅 URL 指到
+`http(s)://你的主机:<webhookPort><webhookPath>`（TLS 由你的反向代理终结）。
+事件进与 WS 路径完全相同的 dispatcher — 去重与入队链路共用。
+
+### 配对审批 CLI
+
+`dmPolicy: "pairing"` 下，陌生私聊发送者会收到配对码。在运行桥的机器上审批
+（与运行中的桥并发安全 — 共用 `pairing.db` 上的短 sqlite 事务）：
+
+```bash
+bun run src/index.ts pairing list            # 列出待审批 code + open_id
+bun run src/index.ts pairing approve ABCD1234 # 审批一个 code
 ```
 
 ## 斜杠命令

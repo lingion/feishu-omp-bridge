@@ -19,8 +19,10 @@ import { MessageBatcher, mergeBatched, type BatchedItem } from "./batcher.ts";
 import { EventDedup } from "./dedup.ts";
 import { FeishuReply } from "./reply.ts";
 import { ConnectionSupervisor } from "./supervisor.ts";
-import { splitText } from "./chunking.ts";
 import { eventTokenValid } from "./verify.ts";
+import { sendTextOut } from "./outbound.ts";
+import { pairingList, pairingApprove } from "./pairing-cli.ts";
+import { startWebhookServer } from "./webhook.ts";
 
 
 /** Persisted per-chat model overrides, backed by the session store. */
@@ -40,7 +42,8 @@ class ModelOverrideStore implements OverrideStore {
 class FeishuBridge {
 	private readonly cfg;
 	private readonly client: lark.Client;
-	private readonly ws: lark.WSClient;
+	private readonly ws: lark.WSClient | null;
+	private webhookServer: Bun.Server<undefined> | null = null;
 	private readonly omp: OmpSessionManager;
 	private readonly access: AccessControl;
 	private readonly media: FeishuMedia;
@@ -67,29 +70,36 @@ class FeishuBridge {
 			appSecret: cfg.appSecret,
 			domain: cfg.domainUrl,
 		});
-		this.ws = new lark.WSClient({
-			appId: cfg.appId,
-			appSecret: cfg.appSecret,
-			domain: cfg.domainUrl,
-			loggerLevel: lark.LoggerLevel.info,
-			// Bound the WS handshake: without this a stuck DNS/proxy path hangs
-			// the connect attempt forever and the retry loop never advances.
-			handshakeTimeoutMs: 15_000,
-			// Liveness watchdog (seconds): a silently dead socket (NAT drop)
-			// emits no close event; without a pong watchdog the bridge would
-			// sit "connected" and receive nothing.
-			wsConfig: { pingTimeout: 30 },
-			onReady: () => this.supervisor?.notifyConnected(),
-			onReconnected: () => this.supervisor?.notifyConnected(),
-			onReconnecting: () => console.error("[ws] reconnecting…"),
-			onError: (err) => this.supervisor?.notifyTerminalFailure(err),
-		});
-		this.supervisor = new ConnectionSupervisor({
-			restart: async () => {
-				console.error("[ws-supervisor] restarting WS client");
-				await this.ws.start({ eventDispatcher: this.dispatcher! });
-			},
-		});
+		// WS transport only exists in websocket mode; webhook mode listens on
+		// local HTTP instead and must never open a long connection.
+		this.ws =
+			cfg.connectionMode === "websocket"
+				? new lark.WSClient({
+						appId: cfg.appId,
+						appSecret: cfg.appSecret,
+						domain: cfg.domainUrl,
+						loggerLevel: lark.LoggerLevel.info,
+						// Bound the WS handshake: without this a stuck DNS/proxy path hangs
+						// the connect attempt forever and the retry loop never advances.
+						handshakeTimeoutMs: 15_000,
+						// Liveness watchdog (seconds): a silently dead socket (NAT drop)
+						// emits no close event; without a pong watchdog the bridge would
+						// sit "connected" and receive nothing.
+						wsConfig: { pingTimeout: 30 },
+						onReady: () => this.supervisor?.notifyConnected(),
+						onReconnected: () => this.supervisor?.notifyConnected(),
+						onReconnecting: () => console.error("[ws] reconnecting…"),
+						onError: (err) => this.supervisor?.notifyTerminalFailure(err),
+					})
+				: null;
+		if (this.ws) {
+			this.supervisor = new ConnectionSupervisor({
+				restart: async () => {
+					console.error("[ws-supervisor] restarting WS client");
+					await this.ws!.start({ eventDispatcher: this.dispatcher! });
+				},
+			});
+		}
 		this.omp = new OmpSessionManager({ cwd: cfg.ompCwd, modelPattern: cfg.ompModel });
 		this.store = new SessionStore(cfg.sessionDbPath);
 		this.overrides = new ModelOverrideStore(this.store);
@@ -176,7 +186,20 @@ class FeishuBridge {
 			groupPolicy: this.cfg.groupPolicy,
 			streaming: this.cfg.streaming.mode,
 		});
-		await this.ws.start({ eventDispatcher: dispatcher });
+		if (this.cfg.connectionMode === "webhook") {
+			this.webhookServer = startWebhookServer(dispatcher, {
+				port: this.cfg.webhookPort,
+				path: this.cfg.webhookPath,
+				verificationToken: this.cfg.verificationToken,
+				encryptKey: this.cfg.encryptKey,
+			});
+			console.info(
+				`[webhook] listening on http://0.0.0.0:${this.webhookServer.port}${this.cfg.webhookPath}` +
+					(this.cfg.encryptKey ? " (encrypted payloads supported)" : " (plaintext only; set encryptKey for encryption)"),
+			);
+		} else {
+			await this.ws!.start({ eventDispatcher: dispatcher });
+		}
 
 		process.once("SIGINT", () => void this.shutdown());
 		process.once("SIGTERM", () => void this.shutdown());
@@ -432,16 +455,8 @@ class FeishuBridge {
 
 	private async sendText(chatId: string, text: string): Promise<void> {
 		// Long command output / pairing notices are split, never silently cut.
-		const chunks = splitText(text, {
-			limit: this.cfg.textChunkLimit,
-			mode: this.cfg.streaming.chunkMode,
-		});
-		for (const chunk of chunks) {
-			await this.client.im.v1.message.create({
-				params: { receive_id_type: "chat_id" },
-				data: { receive_id: chatId, content: JSON.stringify({ text: chunk }), msg_type: "text" },
-			});
-		}
+		// renderMode routing lives in sendTextOut (auto/raw = text, card = markdown card).
+		await sendTextOut(this.client, chatId, this.cfg, text);
 	}
 
 	/** Send an interactive card with a title + markdown body (used by events.notify). */
@@ -476,6 +491,7 @@ class FeishuBridge {
 	private async shutdown(): Promise<void> {
 		console.info("feishu-omp bridge shutting down…");
 		this.supervisor?.stop();
+		this.webhookServer?.stop(true);
 		// Flush buffered inbound messages so a graceful restart does not drop
 		// them, and WAIT for the resulting turns: exiting mid-flush would close
 		// the ledger/store under a running turn and lose the reply anyway.
@@ -502,8 +518,22 @@ function readObj(obj: unknown, key: string): unknown {
 }
 
 async function main(): Promise<void> {
-	// `bridge service install|uninstall` manages the launchd agent.
 	const sub = process.argv[2];
+	// `bridge pairing list|approve <code>` manages DM pairing approvals.
+	// Shares pairing.db with a running bridge (short sqlite transactions).
+	if (sub === "pairing") {
+		const action = process.argv[3];
+		const cfg = loadConfig();
+		if (action === "list") {
+			process.exit(pairingList(cfg));
+		} else if (action === "approve") {
+			process.exit(pairingApprove(cfg, process.argv[4]));
+		} else {
+			console.log("usage: bun run src/index.ts pairing [list|approve <code>]");
+			process.exit(1);
+		}
+	}
+	// `bridge service install|uninstall` manages the launchd agent.
 	if (sub === "service") {
 		const action = process.argv[3];
 		const bun = process.argv[0];

@@ -47,6 +47,9 @@ reference plugins on the development machine.
 | Capability | Reference |
 |---|---|
 | Bot DMs + group chats (WSClient long-conn) | OpenClaw / Hermes |
+| Webhook transport (`connectionMode: "webhook"`, local HTTP event callbacks) | OpenClaw `connectionMode` |
+| `renderMode`: auto / raw / card outbound rendering | OpenClaw `renderMode` |
+| Pairing approval CLI (`pairing list` / `pairing approve <code>`) | OpenClaw pairing |
 | Streaming card replies (debounced patch) | Hermes `flush` |
 | Receive **images** → omp ImageAttachment | Hermes `_download_feishu_image` |
 | Receive **.txt/.md** files — content inlined (<64 KiB) | Hermes `_maybe_extract_text_document` |
@@ -157,6 +160,7 @@ Copy `config.example.json5` to `feishu-bridge.json5` for the full schema.
 ```json5
 {
   domain: "feishu",  // or "lark" for international
+  connectionMode: "websocket", // or "webhook" (local HTTP event callbacks)
   dmPolicy: "allowlist",
   allowFrom: ["ou_xxx"],
   groupPolicy: "allowlist",
@@ -165,10 +169,46 @@ Copy `config.example.json5` to `feishu-bridge.json5` for the full schema.
   groupSessionScope: "group",
   ompCwd: "/Users/you/project",
   ompModel: null,     // pin a model, e.g. "anthropic/claude-sonnet-4"
+  renderMode: "auto", // auto | raw | card (see below)
   streaming: { mode: "partial", chunkMode: "length" },
   deliveryLedger: true,
   tools: { doc: true, chat: true, wiki: true, drive: true, bitable: true },
 }
+```
+
+### renderMode (outbound rendering)
+
+| Mode | Agent replies | Notices (command output / pairing / redelivery) |
+|---|---|---|
+| `auto` (default) | Interactive markdown cards, streamed via debounced patch — unchanged behavior | Plain text messages |
+| `raw` | Plain text messages; text messages are not patchable, so streaming appends new messages instead of patching one card | Plain text messages |
+| `card` | Interactive markdown cards (same as auto) | Upgraded to interactive markdown cards |
+
+### connectionMode (event transport)
+
+| | `websocket` (default) | `webhook` |
+|---|---|---|
+| Transport | Feishu WSClient long connection | Local HTTP listener (`Bun.serve`) |
+| `verificationToken` | Optional (transport is authenticated; defense in depth) | **Required** — startup fails without it |
+| URL verification challenge | n/a | Echoed, plaintext and encrypted |
+| `encryptKey` (AES-256-CBC) | Supported | Supported; encrypted payloads without a configured key are rejected (400) |
+| `X-Lark-Signature` header check | Not performed | Not performed — the verification-token comparison is the auth gate |
+| Port / path | n/a | `webhookPort` (default `3000`) / `webhookPath` (default `"/feishu/events"`) |
+
+Webhook mode never opens a WS connection. Point the app console's event
+subscription URL at `http(s)://your-host:<webhookPort><webhookPath>` (TLS
+termination via your reverse proxy). Events enter the same dispatcher as
+the WS path — dedup and enqueueing are shared.
+
+### Pairing approval CLI
+
+With `dmPolicy: "pairing"`, unknown DM senders receive a pairing code.
+Approve from the machine running the bridge (safe alongside a running
+bridge — short sqlite transactions on the shared `pairing.db`):
+
+```bash
+bun run src/index.ts pairing list            # list pending codes + open_ids
+bun run src/index.ts pairing approve ABCD1234 # approve one code
 ```
 
 ## Slash Commands

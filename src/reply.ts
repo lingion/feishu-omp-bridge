@@ -1,5 +1,6 @@
 import type * as lark from "@larksuiteoapi/node-sdk";
 import { splitText } from "./chunking.ts";
+import type { RenderMode } from "./config-types.ts";
 
 /**
  * Streams omp text deltas into a Feishu card (debounced patches), then
@@ -19,6 +20,8 @@ export type ReplyConfig = {
 	streaming: { mode: string; chunkMode: "length" | "newline" };
 	replyInThread: string;
 	textChunkLimit: number;
+	/** auto/card = interactive markdown card (today's behavior); raw = plain text. */
+	renderMode?: RenderMode;
 };
 
 export class FeishuReply {
@@ -69,11 +72,12 @@ export class FeishuReply {
 		this.rendered = first;
 	}
 
-	/** Final delivery: chunk 1 into the live card, the rest as new cards. */
+	/** Final delivery: chunk 1 into the live message, the rest as new messages. */
 	private async flushFinal(): Promise<void> {
 		const chunks = this.chunks();
 		const first = chunks[0] ?? "…";
-		if (first !== this.rendered || !this.cardMessageId) {
+		// raw mode has no patchable live message: always send the final text.
+		if (this.isRaw || first !== this.rendered || !this.cardMessageId) {
 			await this.sendOrPatch(first);
 			this.rendered = first;
 		}
@@ -82,8 +86,7 @@ export class FeishuReply {
 				params: { receive_id_type: "chat_id" },
 				data: {
 					receive_id: this.chatId,
-					content: buildCardContent(chunk),
-					msg_type: "interactive",
+					...buildOutboundPayload(this.cfg.renderMode, chunk),
 				},
 			});
 		}
@@ -109,14 +112,18 @@ export class FeishuReply {
 		return kept;
 	}
 
+	/** raw mode delivers plain text messages; text messages are not patchable. */
+	private get isRaw(): boolean {
+		return this.cfg.renderMode === "raw";
+	}
+
 	private async sendOrPatch(text: string): Promise<void> {
-		if (!this.cardMessageId) {
-			const content = buildCardContent(text);
+		const payload = buildOutboundPayload(this.cfg.renderMode, text);
+		if (this.isRaw || !this.cardMessageId) {
 			const res = this.replyToMessageId
 				? await this.client.im.v1.message.reply({
 						data: {
-							content,
-							msg_type: "interactive",
+							...payload,
 							// replyInThread enabled: root reply creates a topic thread;
 							// subsequent group messages in that thread route to the same omp
 							// session via groupSessionScope: group_topic (scopeKey uses thread_id).
@@ -126,12 +133,12 @@ export class FeishuReply {
 					})
 				: await this.client.im.v1.message.create({
 						params: { receive_id_type: "chat_id" },
-						data: { receive_id: this.chatId, content, msg_type: "interactive" },
+						data: { receive_id: this.chatId, ...payload },
 					});
 			this.cardMessageId = res.data?.message_id;
 		} else {
 			await this.client.im.v1.message.patch({
-				data: { content: buildCardContent(text) },
+				data: { content: payload.content },
 				path: { message_id: this.cardMessageId },
 			});
 		}
@@ -144,4 +151,20 @@ export function buildCardContent(text: string): string {
 		header: { template: "blue", title: { content: "omp", tag: "plain_text" } },
 		elements: [{ tag: "markdown", content: text || "…" }],
 	});
+}
+
+/**
+ * Unified outbound rendering by renderMode:
+ * - raw: plain text message (msg_type "text"), markdown left verbatim;
+ * - card / auto (and unset): interactive card with a markdown element —
+ *   auto keeps today's smart-card rendering unchanged.
+ */
+export function buildOutboundPayload(
+	mode: RenderMode | undefined,
+	text: string,
+): { msg_type: "text" | "interactive"; content: string } {
+	if (mode === "raw") {
+		return { msg_type: "text", content: JSON.stringify({ text: text || "…" }) };
+	}
+	return { msg_type: "interactive", content: buildCardContent(text) };
 }
